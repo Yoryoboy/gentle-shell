@@ -301,6 +301,24 @@ for (const scenario of ["background", "task", "append-failure", "overflow", "byt
 	});
 }
 
+test("orchestrator_session_id accepts a JSON-string state with actionable errors", async t => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_session_id")!;
+	const before = h.entries.length;
+	// A JSON-encoded string publishes exactly like the equivalent object.
+	const result = await tool.execute("string", { state: JSON.stringify({ objective: "From string", work: { area: "gentle-ai", topic: "string-state" } }) }, undefined, undefined, ctx);
+	assert.match(result.content[0].text, /Current alias \(CURRENT TASK\): string-state/);
+	const published = h.entries.at(-1)!.data as { state: { objective: string } };
+	assert.equal(published.state.objective, "From string");
+	assert.equal(h.entries.length, before + 1);
+	// Malformed JSON fails with an actionable message, never a schema riddle.
+	await assert.rejects(tool.execute("bad-json", { state: "{objective:" }, undefined, undefined, ctx), /JSON/);
+	// A valid JSON string with a flat shape names the nesting rule.
+	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
+});
+
 test("invalid run work rejects before foreign consent or allocation", async t => {
 	const h = fakePi(), runtime = deps(), { ctx, dialogs } = fakeContext();
 	gentleAgents(h.pi, {}, runtime.deps);
@@ -4725,16 +4743,23 @@ test("a task that finishes live stays visible as history, in both scopes, and it
 	const started = await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Persist me", mode: "background" }, undefined, undefined, ctx);
 	const id = (started.details.gentleAgents as { taskId: string }).taskId;
 	await tick();
-	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Kept." }] }] });
-	harness.children[0].emit({ type: "agent_settled" });
-	await tick();
 	const tasksDir = join(home, ".pi", "agent", "gentle-agents", "tasks");
 	let stored = await loadHistory(tasksDir);
 	for (let attempt = 0; attempt < 40 && !stored.some((entry) => entry.task.id === id); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		stored = await loadHistory(tasksDir);
 	}
-	assert.ok(stored.some((entry) => entry.task.id === id && entry.task.result === "Kept."), "the finished task is on disk");
+	assert.ok(stored.some((entry) => entry.task.id === id && entry.task.result !== "Kept."), "observe the launch record before the child finishes");
+	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Kept." }] }] });
+	harness.children[0].emit({ type: "agent_settled" });
+	await tick();
+	// The last observed history can still contain the durable launch record.
+	const hasFinishedResult = () => stored.some((entry) => entry.task.id === id && entry.task.status === TASK_STATUS.COMPLETED && entry.task.result === "Kept.");
+	for (let attempt = 0; attempt < 40 && !hasFinishedResult(); attempt += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		stored = await loadHistory(tasksDir);
+	}
+	assert.ok(hasFinishedResult(), "the finished task is on disk");
 
 	// A completely different session still resolves it by id on demand, with
 	// nothing restored in advance.
@@ -5891,7 +5916,7 @@ test("orchestrator_list flags classified-work peers that never publish state (#2
 		assert.equal(result.content[0].text, "Advertised sessions (reachability is unknown):\n"
 			+ "- peer · Silent worker · Session name: Silent worker · Current alias (CURRENT TASK): unknown · Initial alias (FIRST TASK): unknown · recorded workspace: /repo"
 			+ " · repository: unknown · metadata: recent\n  recorded catalog (not Git identity): {\"tasks\":[],\"registered\":[],\"omittedTasks\":0,\"omittedRegistered\":0} · work state: never published"
-			+ "\n1 of 1 advertised sessions have never published work state. Publication is mandatory for classified work: each owner session publishes state (objective, work.topic) at session start and again on every task-topic change via orchestrator_session_id.");
+			+ "\n1 of 1 advertised sessions have never published work state. Progress publishes automatically from the todo list; an owner session publishes objective, work.topic, decisions or blockers via orchestrator_session_id only when they change.");
 		assert.equal((result.details.gentleAgents as any).candidates[0].statePublished, false);
 		publisher.updateDiscovery(peer, { workspace: "/repo", tasks: [], state: {
 			schema: 2, sessionId: "peer", cwd: "/repo", recordedAt: 1, source: "owner-curated",
@@ -7699,6 +7724,39 @@ test("bash_background returns at once, and an idle parent gets one stored exit n
 		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
 	} finally {
 		await fire("session_shutdown", ctx);
+		jobs.cleanup();
+	}
+});
+
+test("a job notice survives session switching and is delivered only to its owner (#3205)", async () => {
+	const { pi, tools, fire, sent } = fakePi();
+	const jobs = fakeJobShell();
+	gentleAgents(pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const { ctx: owner } = fakeContext();
+	const { ctx: other } = fakeContext();
+	Object.assign(other.sessionManager, { getSessionId: () => "s2" });
+	const notices = () => sent.filter((entry) => entry.message.customType === "gentle-jobs.notice");
+	try {
+		await fire("session_start", owner);
+		await fire("agent_start", owner);
+		await tools.get("bash_background")!.execute("b1", { command: "make build", label: "owner job" }, undefined, undefined, owner);
+		jobs.runs[0]!.exit(0);
+		await jobIo();
+		assert.equal(notices().length, 0, "the busy owner holds the exit notice");
+
+		await fire("session_start", other, { reason: "new" });
+		await fire("agent_settled", other);
+		await fire("turn_end", other);
+		assert.equal(notices().length, 0, "the inactive owner's notice is never delivered to another session");
+
+		await fire("session_start", owner, { reason: "resume" });
+		await fire("turn_end", owner);
+		await eventually(() => notices().length === 1, "resuming the owner delivers its retained notice");
+		assert.match(String(notices()[0]!.message.content), /job-1 \(\"owner job\"\) exited with code 0/);
+		await fire("turn_end", owner);
+		assert.equal(notices().length, 1, "the retained notice is delivered exactly once");
+	} finally {
+		await fire("session_shutdown", owner);
 		jobs.cleanup();
 	}
 });

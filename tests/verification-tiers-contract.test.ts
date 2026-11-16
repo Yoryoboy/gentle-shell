@@ -54,6 +54,24 @@ test("P16: the user's failing command is run even when it is the suite the write
 	assert.ok(docs.includes("it does not re-run the suite the writer reported, because the parent's single spot check of one reported command is the check on the writer's own results; the one exception is the user's failing command the parent passes, which it runs even when it is that suite."), "the docs state the same exception next to the prohibition");
 });
 
+// Cost-speed S15 P17 (from the review of gentle-ai PR #6072): a passing run on the change proves nothing when the
+// user's failing command did not fail at the baseline with the user's error; the fix stays unverified then.
+test("P17: a user-reported fix is verified only when the failure reproduces at the baseline with the user's error", () => {
+	const kinds = sectionOf(verify, "## Evidence by change kind");
+	const rule = kinds.split("\n").find((line) => line.startsWith("- **A fix for a failure the user reported**")) ?? "";
+	containsAll(rule, [
+		"against the baseline and against the change",
+		"The fix is not verified until that command passes there.",
+		"The failure counts as reproduced only when that command fails at the baseline with the user's error; when it passes at the baseline or fails there with a different error, report the fix unverified and say which, never verified.",
+	], "verifier body baseline-reproduction condition");
+	const docRule = docs.split("\n").find((line) => line.startsWith("- **A fix for a failure the user reported**")) ?? "";
+	containsAll(docRule, [
+		"the verifier runs that command against the baseline and against the change",
+		"The fix is not verified until that command passes there.",
+		"The failure counts as reproduced only when that command fails at the baseline with the user's error; when it passes at the baseline or fails there with a different error, the verifier reports the fix unverified and says which, never verified.",
+	], "docs baseline-reproduction condition");
+});
+
 // Part A, rule 2: external tools and environments.
 test("P8 rule 2: an external tool or environment change is reproduced with the real tool and configuration plus own probes", () => {
 	const kinds = sectionOf(verify, "## Evidence by change kind");
@@ -105,12 +123,12 @@ test("P8: change kinds never change when a verifier runs, and the verifier keeps
 	containsAll(verify, ["No network, no installs, no writes outside the scratch directory."], "verify isolation");
 });
 
-// Part B, C1: second correction first, then the single Needs your decision.
-test("P8 C1: the second correction is stated before the remaining blockers become one Needs your decision", () => {
+// Part B, C1: second correction first, then the scoped partial stop (harness-continuity T6).
+test("P8 C1: the second correction is stated before the remaining blockers leave the unit partial", () => {
 	const second = verification.indexOf("A second correction runs automatically only when the recheck shows the same blocker still failing");
-	const decision = verification.indexOf("Blockers still open after that stop as one **Needs your decision**");
+	const decision = verification.indexOf("Blockers still open after that leave the unit `status: partial`");
 	assert.ok(second >= 0 && decision >= 0, "both correction sentences must stay");
-	assert.ok(second < decision, "the second correction must come before the Needs your decision stop");
+	assert.ok(second < decision, "the second correction must come before the partial stop");
 });
 
 // Part B, C2: writers add probes as tests; the parent owns git.
@@ -172,8 +190,8 @@ test("P8 preservation: verifier setup self-correction, first-launch reads, resum
 		"Run the spec's example commands on your first launch",
 		"When resumed in the same child session, do not re-read skill files or spec sections you already read there unless they changed or the parent says so",
 		"Probe on your first launch; never wait for further authorization.",
-		"any requested `## Key Learnings` block",
 	], "verify preserved rules");
+	assert.ok(!verify.includes("Key Learnings"), "S8: the retired Key Learnings ritual stays out of the verifier");
 	containsAll(verification, [
 		"one correction batch that fixes every reported blocker",
 		"a new finding never earns one",
@@ -189,8 +207,8 @@ test("P8 B1: the parent passes the user's environment and runs the real-case che
 		"Run yourself any real-case check the verifier leaves unverified before calling the change verified.",
 	], "verification handoff B1");
 	// Cost-speed S15 P5a: the always-on verifier-setup paragraph moved into this module (MODULE_BUDGETS in
-	// tests/task-size-routing-contract.test.ts holds the arithmetic): 7,900 -> 8,608 B; mode-neutral wording: 8,656 B; P16 conditional commit, paid by trimming restated phrases: 8,648 B.
-	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 8_648, "the module stays within its 8,648 B budget");
+	// tests/task-size-routing-contract.test.ts holds the arithmetic): 7,900 -> 8,608 B; mode-neutral wording: 8,656 B; P16 conditional commit, paid by trimming restated phrases: 8,648 B; gentle-shell#3082 terminal-disposition raise: 8,900 B (#3149).
+	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 8_900, "the module stays within its 8,900 B budget");
 });
 
 // B2: the verifier never re-runs the writer's reported suite, and no other sentence of its body orders it.

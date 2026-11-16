@@ -19,6 +19,13 @@ import { DesignPartsError, createDesignPartStore, sendDesignPart, type DesignPar
 const HOST = "127.0.0.1";
 /** Design directory names the canvas serves: kebab-case, never a dot or path segment. */
 export const DESIGN_SLUG = /^[a-z0-9][a-z0-9-]*$/;
+
+/** One-line diagnostic naming why canvas change events cannot fire; surfaced per SSE stream (gentle-shell#3156). */
+export function describeWatchFailure(error: unknown): string {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	if (code === "ENOSPC") return "fs.watch failed: ENOSPC (inotify watch limit exhausted; check fs.inotify.max_user_watches)";
+	return `fs.watch failed: ${code ?? String(error)}`;
+}
 const SLUG = DESIGN_SLUG;
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{16,128}$/;
 const ASSET_DIR = fileURLToPath(new URL("../assets/design-canvas/", import.meta.url));
@@ -182,10 +189,14 @@ function partFailure(error: unknown): never {
 	throw new HttpError(400, "invalid-part", { error: "invalid-part", reason: error.message });
 }
 
-/** layout.json failures as HTTP: an unknown design is 404, a refused layout 400 with its reason. */
+/**
+ * layout.json failures as HTTP: an unknown design is 404, a layout.json that cannot be read or used 422 with its reason
+ * (never overwritten here; the canvas keeps the layout it shows), a refused layout 400 with its reason.
+ */
 function layoutFailure(error: unknown): never {
 	if (!(error instanceof DesignLayoutError)) throw error;
 	if (error.code === "not-found") throw new HttpError(404, "not-found");
+	if (error.code === "invalid-file") throw new HttpError(422, "unreadable-layout", { error: "unreadable-layout", reason: error.message });
 	throw new HttpError(400, "invalid-layout", { error: "invalid-layout", reason: error.message });
 }
 
@@ -378,7 +389,18 @@ function scriptJson(value: unknown): string {
 	return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 }
 
-function injectInspector(html: string, tag: string): string {
+/**
+ * The inspector tag the server injects into every artboard served under `base`. canvas-export.js builds the
+ * same tag (same escaping) to remove it again for Download HTML; its tests serve artboards through injectInspector,
+ * so a change here fails them.
+ */
+function inspectorTag(base: string): string {
+	return `<script src="${escapeHtml(base)}assets/inspector.js"></script>`;
+}
+
+/** The artboard HTML as served: the inspector tag before the last `</body>`, or at the end without one. */
+export function injectInspector(html: string, base: string): string {
+	const tag = inspectorTag(base);
 	const index = html.toLowerCase().lastIndexOf("</body>");
 	return index === -1 ? html + tag : html.slice(0, index) + tag + html.slice(index);
 }
@@ -536,6 +558,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	let ownOrigins = new Set<string>();
 	let closing: Promise<void> | undefined;
 	let watcher: FSWatcher | undefined;
+	let watchFailure: string | undefined;
 	const clients = new Set<ServerResponse>();
 	const pending = new Map<string, NodeJS.Timeout>();
 	let heartbeat: NodeJS.Timeout | undefined;
@@ -660,7 +683,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			await handle.close();
 		}
 		const body = type.startsWith("text/html")
-			? injectInspector(content.toString("utf8"), `<script src="${escapeHtml(base)}assets/inspector.js"></script>`)
+			? injectInspector(content.toString("utf8"), base)
 			: content;
 		raw(res, body, { "Content-Type": type, "Content-Security-Policy": artboardCsp(String(req.headers.host)) });
 	}
@@ -942,12 +965,14 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			const next = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
 				if (typeof filename === "string" && filename) queueChange(filename);
 			});
-			next.on("error", () => {
+			next.on("error", (error) => {
+				watchFailure = describeWatchFailure(error);
 				next.close();
 				if (watcher === next) watcher = undefined;
 			});
 			watcher = next;
-		} catch {
+		} catch (error) {
+			watchFailure = describeWatchFailure(error);
 			watcher = undefined;
 		}
 	}
@@ -957,6 +982,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		await ensureWatcher();
 		res.writeHead(200, { ...BASE_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", Connection: "keep-alive" });
 		res.write("retry: 2000\n\n: connected\n\n");
+		if (watchFailure) res.write(`: watch-failed: ${watchFailure}\n\n`);
 		clients.add(res);
 		req.socket.setTimeout(0);
 		const drop = () => clients.delete(res);
@@ -1079,9 +1105,10 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 				return slug && SLUG.test(slug) ? async (_req, res) => reply(res, 200, await partStore.read(slug).catch(partFailure)) : undefined;
 			}
 			if (tail.length === 3 && tail[2] === "layout") {
-				// A missing, unreadable or invalid layout.json is `layout: null`: the canvas lays the artboards out in a row.
+				// A missing layout.json is `layout: null` (the canvas lays the artboards out in a row); one that cannot be read
+				// or holds no valid layout is a 422 with the reason (canvas-layout S17), so a disk error never resets a layout.
 				const slug = safeSegment(tail[1]);
-				return slug && SLUG.test(slug) ? async (_req, res) => reply(res, 200, { layout: await layouts.read(slug).catch(layoutFailure) }) : undefined;
+				return slug && SLUG.test(slug) ? async (_req, res) => reply(res, 200, { layout: await layouts.load(slug).catch(layoutFailure) }) : undefined;
 			}
 		}
 		if (head === "files" && tail.length >= 2) {
