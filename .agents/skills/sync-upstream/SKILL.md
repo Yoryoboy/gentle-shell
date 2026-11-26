@@ -4,7 +4,7 @@ description: "Trigger: sync upstream, update fork, actualizar fork, traer cambio
 license: Apache-2.0
 metadata:
   author: Yoryoboy
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Activation Contract
@@ -18,6 +18,9 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
 - Integrate with `git merge --no-ff upstream/main`; never rebase `main` and never force push: `main` is published.
 - Never resolve a conflict by taking upstream's side wholesale in a file that a fork-only commit touches. Combine both sides so the fork behavior and the upstream change both remain.
 - Create a backup branch before merging.
+- A merge must never delete a fork-local file (`.agents/**`). This already happened once: PR #3170 was branched from the fork's `main`, so it carried 11 fork-only commits (this skill included) into upstream; upstream then deleted the skill in `1e8640220`, and the next sync applied that deletion cleanly. Git was right, the leak was the cause.
+- Branches for upstream PRs start from `upstream/main` (`git switch -c <branch> upstream/main`), never from the fork's `main`.
+- `upstream` is fetch-only: its push URL stays `DISABLED`.
 - Never stage or commit `odd/work/`: stage only explicit paths (`git add <file>`), never `git add -A` or `git add .`.
 - Do not push while typecheck or tests fail, or while a conflict is unresolved.
 - Report in the user's language; commit messages stay in English.
@@ -28,7 +31,9 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
 | --- | --- |
 | Only untracked `odd/work/` in `git status` | Session runtime artifacts (herdr activity): not dirty, proceed and leave them untouched |
 | Working tree dirty (anything besides untracked `odd/work/`) or not on `main` | Stop and ask; do not stash or switch on your own |
-| `upstream` remote missing | Add `https://github.com/Gentleman-Programming/gentle-shell.git` as `upstream` |
+| `upstream` remote missing | Add `https://github.com/Gentleman-Programming/gentle-shell.git` as `upstream`, then `git remote set-url --push upstream DISABLED` |
+| `git remote get-url --push upstream` is not `DISABLED` | `git remote set-url --push upstream DISABLED` before anything else |
+| Step 7 deletion guard lists any file | Stop: do not push. Restore each file with `git checkout ORIG_HEAD -- <file>`, commit, rerun the guard, and report which commit deleted it |
 | `origin/main` is ahead of `HEAD` (pushed from another machine) | `git merge --ff-only origin/main` before merging upstream |
 | `HEAD..upstream/main` is empty | Report "Git up to date", skip steps 4–7, still run steps 8–12 |
 | Conflict whose intent on either side is unclear | Ask one focused question naming the file and both intents |
@@ -51,7 +56,9 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
 4. `git branch -f backup/main-pre-upstream-sync HEAD`.
 5. `git merge --no-ff upstream/main -m "merge: integrate upstream/main"`.
 6. For each conflict: read both sides and the fork commit that introduced the local side (`git log upstream/main..ORIG_HEAD -- <file>`), merge the intents, `git add`, then `git commit --no-edit`.
-7. Preservation check: for every file in the fork-only commits, `git diff <fork-commit> HEAD -- <file>` must still show the fork's added lines.
+7. Preservation check, both parts mandatory before step 8:
+   - Deletion guard: `git diff --diff-filter=D --name-only ORIG_HEAD HEAD -- .agents/` must print nothing. Then list every other deletion with `git diff --diff-filter=D --name-only ORIG_HEAD HEAD` and name, for each one, the upstream commit that deleted it (`git log --oneline -1 --diff-filter=D upstream/main -- <file>`); report them in the output.
+   - Content check: for every file in the fork-only commits, `git diff <fork-commit> HEAD -- <file>` must still show the fork's added lines.
 8. Dependencies: always run `npx -y pnpm@11.1.1 install`.
 9. Pi runtime: `npx -y pnpm@11.1.1 update --no-save '@earendil-works/*'`, then read the version back with `node -p "require('./node_modules/@earendil-works/pi-coding-agent/package.json').version"`. `--no-save` is mandatory: without it pnpm rewrites the `package.json` ranges, a permanent fork drift. pnpm's `minimumReleaseAge` (72 h) may hold back a fresh Pi release; that is policy, not a failure. If `pnpm-lock.yaml` changed, commit it alone: `chore(deps): update Pi runtime to <version>`. The running session loads Pi from this `node_modules`, so after a Pi bump its lazy-loaded tools (codemode) can break: prefer plain tools for the rest of the run and tell the user to restart `gsm`.
 10. Verify: `npx -y pnpm@11.1.1 run typecheck` then `npx -y pnpm@11.1.1 test`. Use background execution; the suite takes about three minutes.
