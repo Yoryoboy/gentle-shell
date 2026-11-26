@@ -316,7 +316,7 @@ test("public acknowledgement relays one current provider vector and never replay
 	assert.equal(acknowledgementRequests.length, 1);
 });
 
-test("approved acknowledgement reuses an explicit STATUS excluded-untracked selection and clears it after consumption", async () => {
+test("approved acknowledgement uses fresh STATUS after an explicit excluded-untracked selection", async () => {
 	const cwd = process.cwd();
 	const lineageId = "acknowledge-approved-excluded-untracked";
 	const selection = {
@@ -365,7 +365,7 @@ test("approved acknowledgement reuses an explicit STATUS excluded-untracked sele
 	);
 	assert.deepEqual(requests, [
 		{ cwd, lineageId, agent: "pi", ...selection },
-		{ cwd, lineageId, ...selection },
+		{ cwd, lineageId },
 		{ cwd, lineageId, agent: "pi" },
 	]);
 	assert.equal(acknowledgements, 1);
@@ -751,7 +751,7 @@ test("selectorless STATUS uses a retained committed selector only at its retaine
 	]);
 });
 
-test("STATUS preserves retained intended-untracked selection through selectorless same-lineage replacement collection", async () => {
+test("STATUS forwards only explicit intended-untracked selection and preserves replacement collection", async () => {
 	const cwd = process.cwd();
 	const lineageId = "selectorless-replacement";
 	const selectedUntracked = {
@@ -793,7 +793,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		undefined,
 		selections,
 	);
-	assert.equal(selections.size, 2);
+	assert.equal(selections.size, 1);
 	await __testing.executeReviewControllerOperation(
 		{ operation: "status", lineageId, input: JSON.stringify({ baseRef: "main", committedOnly: true }) },
 		cwd,
@@ -804,7 +804,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		selections,
 	);
 	assert.deepEqual(requests[1], { cwd, lineageId, agent: "pi", baseRef: "main", committedOnly: true });
-	assert.equal(selections.size, 1);
+	assert.equal(selections.size, 0);
 	const replacementStatus = await __testing.executeReviewControllerOperation(
 		{ operation: "status", lineageId },
 		cwd,
@@ -814,7 +814,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		undefined,
 		selections,
 	);
-	assert.equal(selections.size, 2);
+	assert.equal(selections.size, 1);
 	const bindingA = bindingOf(initialStatus);
 	const bindingB = bindingOf(replacementStatus);
 	assert.notEqual(bindingA, bindingB);
@@ -829,7 +829,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		true,
 	);
 	assert.deepEqual({ outcome: stale.outcome, requests: requests.length, captures }, { outcome: "capture-binding-rejected", requests: 4, captures: 0 });
-	assert.deepEqual(requests[3], { cwd, lineageId, agent: "pi", ...selectedUntracked });
+	assert.deepEqual(requests[3], { cwd, lineageId, agent: "pi" });
 
 	const captured = await __testing.executeReviewCaptureOperation(
 		{ lineageId, collectBinding: bindingB, correctionLines: 1 },
@@ -844,16 +844,16 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 	assert.deepEqual(requests, [
 		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
 		{ cwd, lineageId, agent: "pi", baseRef: "main", committedOnly: true },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
+		{ cwd, lineageId, agent: "pi" },
+		{ cwd, lineageId, agent: "pi" },
+		{ cwd, lineageId, agent: "pi" },
 	]);
 	assert.equal(captures, 1);
 
 	const override = { ...selectedUntracked, expectedUntrackedInventory: "override-inventory", intendedUntracked: ["generated/override.json"] };
 	await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input: JSON.stringify(override) }, cwd, native, undefined, undefined, undefined, selections);
 	await __testing.executeReviewControllerOperation({ operation: "status", lineageId }, cwd, native, undefined, undefined, undefined, selections);
-	assert.deepEqual(requests.slice(-2), Array.from({ length: 2 }, () => ({ cwd, lineageId, agent: "pi", ...override })));
+	assert.deepEqual(requests.slice(-2), [{ cwd, lineageId, agent: "pi", ...override }, { cwd, lineageId, agent: "pi" }]);
 });
 
 test("route retention caps, rejects collisions and invalid selectors, and clears every terminal state", async () => {
@@ -1706,6 +1706,124 @@ test("committed-range selection rejects target-identity drift before START", asy
 	assert.equal(starts, 0);
 });
 
+test("#6221 registered controller resolves bound intended-untracked selection as STATUS, without START or RECOVER", async (t) => {
+	const cwd = realpathSync(repository(t)), otherRoot = realpathSync(repository(t));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	const lineageId = "review-6221", baseRef = git("rev-parse", "HEAD"), namedBase = "refs/heads/main";
+	const bound = status(lineageId, [], "escalated");
+	bound.projection.kind = "base-diff";
+	bound.projection.baseTree = git("rev-parse", "HEAD^{tree}");
+	bound.raw = { schema: "gentle-ai.review-integration.status/v9" };
+	const eligible = "unrelated.md";
+	const input = intendedUntrackedSelection(bound, [eligible]);
+	const argumentTokens = ["--contract=gentle-ai.review-integration/v2", "--next-transition=true", "--agent=pi", `--lineage=${lineageId}`, `--base-ref=${bound.projection.baseTree}`, "--committed-only=true", "--intended-untracked-selection={{value}}"];
+	const submission = { ...input.submission!, argumentTokens, values: [{ ...input.submission!.values[0]!, substitutionLocation: 6 }] };
+	bound.nextTransition = { kind: "collect", reasonCode: "intended_untracked_selection_required", collect: { inputs: [{ ...input, submission }] } };
+	const recovery: ReviewStatusV3 = {
+		...bound, action: "recover", actionDisposition: "escalated",
+		nextTransition: { kind: "execute", reasonCode: "escalation_recovery_available", execute: { operation: "review.recover", arguments: [], preconditions: [], binding: { lineageId, targetIdentity: SHA, revision: SHA } } },
+		raw: { ...bound.raw, authority: { lineage_id: lineageId, revision: SHA, state: "escalated" }, next_transition: { kind: "execute", execute: { operation: "review.recover" } } },
+	};
+	const requests: Array<Record<string, unknown>> = [], mutations: string[] = [];
+	let reread: ReviewStatusV3 = bound;
+	let ambient: ReviewStatusV3 = { ...bound, authority: undefined, applicability: "unrelated", nextTransition: undefined };
+	const native = {
+		targetStatus: async (request: Record<string, unknown>) => {
+			requests.push(request);
+			if (request.intendedUntrackedSelection !== undefined) return recovery;
+			return request.lineageId === lineageId ? reread : ambient;
+		},
+		start: async () => { mutations.push("START"); throw new Error("unexpected START"); },
+		recover: async () => { mutations.push("RECOVER"); throw new Error("unexpected RECOVER"); },
+	} as unknown as NativeReviewCli;
+	const { controller } = reviewRuntime(native, new CandidateViewRegistry());
+	const context = reviewContext(cwd);
+	const run = async (parameters: Record<string, unknown>) => (await controller.execute("6221", parameters, undefined, undefined, context)).details as Record<string, unknown>;
+	const statusParameters = { operation: "status", lineageId, workspaceRoot: cwd, input: JSON.stringify({ baseRef, committedOnly: true }) };
+	const withBase = (ref: string) => ({ ...statusParameters, input: JSON.stringify({ baseRef: ref, committedOnly: true }) });
+	const offered = await run(withBase(namedBase));
+	assert.equal(typeof offered.selectionBinding, "string");
+	const choose = { operation: "select-intended-untracked", selectionBinding: offered.selectionBinding as string, intendedUntracked: [eligible], workspaceRoot: cwd };
+	const selector = { cwd, agent: "pi", lineageId, baseRef: namedBase, committedOnly: true };
+	await t.test("equivalent STATUS selectors preserve the exact binding, but another commit does not", async () => {
+		const equivalent = await run(statusParameters);
+		assert.equal(equivalent.selectionBinding, offered.selectionBinding, JSON.stringify(equivalent));
+		// A different commit with the same tree is not an alias of the offered selector.
+		const otherCommit = git("-c", "user.name=Routing Test", "-c", "user.email=routing@example.invalid", "commit-tree", bound.projection.baseTree, "-p", baseRef, "-m", "different base");
+		const conflict = await run(withBase(otherCommit));
+		assert.deepEqual([conflict.outcome, conflict.reason, conflict.mutation_performed, conflict.mutation_outcome], ["capture-route-registration-rejected", "selector-mismatch", false, "none"]);
+	});
+	const previous = requests.length;
+	const selected = await run(choose);
+	assert.equal(selected.provider_action, "recover", JSON.stringify(selected));
+	assert.deepEqual(requests.slice(previous), [selector, { ...selector, intendedUntrackedSelection: {
+		boundStatus: true, argumentTokens, value: JSON.stringify({ schema: input.schema, untracked_scope: "select", expected_untracked_inventory: SHA, intended_untracked: [eligible] }),
+	} }]);
+	assert.equal(selected.operation, choose.operation);
+	assert.equal(selected.status, "blocked");
+	assert.equal(selected.next_action, "recover-with-provider-disposition");
+	assert.deepEqual(selected.result, recovery.raw);
+	assert.deepEqual(mutations, []);
+
+	await run(withBase(namedBase)); // Obtain a current offer before exercising refusals.
+	const offset = requests.length;
+	const assertRefused = (result: Record<string, unknown>, reason: string) => {
+		assert.equal(result.outcome, "intended-untracked-selection-binding-rejected", JSON.stringify(result));
+		assert.equal(result.reason, reason);
+		assert.equal(result.status, "blocked");
+		assert.equal(result.mutation_performed, false);
+		assert.equal(result.mutation_outcome, "none");
+	};
+	assertRefused(await run({ ...choose, workspaceRoot: otherRoot }), "binding-mismatch");
+	assert.deepEqual(requests.slice(offset), []);
+	assertRefused(await run({ ...choose, selectionBinding: choose.selectionBinding.replace(lineageId, "review-tampered") }), "selection-input-absent");
+	assert.deepEqual(requests.slice(offset), [{ cwd, agent: "pi" }]);
+	await assert.rejects(() => run({ ...choose, lineageId: "review-tampered" }), /exactly selectionBinding/);
+	reread = { ...bound, authority: { ...bound.authority!, lineageId: "review-other" } };
+	assertRefused(await run(choose), "binding-mismatch");
+	reread = { ...bound, targetIdentity: `sha256:${"d".repeat(64)}` };
+	const stale = await run(choose);
+	assertRefused(stale, "status-field-mismatch");
+	assert.equal(stale.field, "target_identity");
+	assert.deepEqual(requests.slice(offset + 1), [selector, selector]);
+
+	// An old provider can issue a selection while omitting bound lineage in
+	// the descriptor. Neither a STATUS selection nor an inspect shortcut may
+	// reinterpret that descriptor as fresh selection or repair its argv.
+	const legacy = { ...bound, nextTransition: { ...bound.nextTransition!, collect: { inputs: [input] } } };
+	reread = legacy;
+	for (const ref of [namedBase, baseRef]) {
+		const observation = await run(withBase(ref));
+		assert.deepEqual(observation.result, legacy.raw, JSON.stringify(observation));
+		assert.equal(observation.selectionBinding, undefined);
+	}
+	const legacySelectOffset = requests.length;
+	const unsupported = await run({ ...choose, selectionBinding: JSON.stringify(input) });
+	assertRefused(unsupported, "selection-input-absent");
+	assert.deepEqual(requests.slice(legacySelectOffset), [{ cwd, agent: "pi" }]);
+	ambient = legacy;
+	const inspect = { operation: "inspect", input: statusParameters.input, untrackedScope: "select" };
+	const observation = { cwd, baseRef, committedOnly: true, agent: "pi" };
+	await t.test("legacy INSPECT validates and replays explicit selection as STATUS", async () => {
+		const from = requests.length;
+		const invalid = await run({ ...inspect, intendedUntracked: ["other.md"] });
+		const valid = await run({ ...inspect, intendedUntracked: [eligible] });
+		assert.deepEqual([invalid.status, invalid.outcome, invalid.reason, invalid.mutation_performed, invalid.mutation_outcome], [
+			"blocked", "inspect-untracked-scope-invalid",
+			"The requested untrackedScope/intendedUntracked combination is invalid for the current intended-untracked stop: paths must be members of the eligible inventory, exclude selects none, and select selects at least one.", false, "none",
+		]);
+		assert.equal(valid.provider_action, "recover", JSON.stringify(valid));
+		assert.deepEqual(valid.result, recovery.raw);
+		assert.deepEqual(requests.slice(from), [observation, observation, { ...observation, untrackedScope: "select", expectedUntrackedInventory: SHA, intendedUntracked: [eligible], intendedUntrackedSelection: {
+			argumentTokens: input.submission!.argumentTokens, value: JSON.stringify({ schema: input.schema, untracked_scope: "select", expected_untracked_inventory: SHA, intended_untracked: [eligible] }),
+		} }]);
+	});
+	const inspected = await run({ operation: "inspect", input: statusParameters.input });
+	assert.equal(inspected.selectionBinding, undefined);
+	assert.doesNotMatch(String(inspected.nextStep), /select-intended-untracked|START/);
+	assert.deepEqual(mutations, []);
+});
+
 // gentle-pi#941: the two remaining refusal reasons had no coverage, so a future
 // refactor could reorder or drop them without a red test. Name each one.
 test("a selection answer against a status with no selection input names the absent input", async (t) => {
@@ -2082,12 +2200,6 @@ test("plain START adopts the pre-lineage selection retained by inspect and delet
 	});
 	assert.equal(starts[0]!.untrackedScope, "select");
 	assert.equal(retained.has(`${cwd}\u0000`), false);
-	const lineageEntry = retained.get(`${cwd}\u0000review-started`) as
-		| { untrackedScope: string; submission?: unknown }
-		| undefined;
-	assert.notEqual(lineageEntry, undefined);
-	assert.equal(lineageEntry!.untrackedScope, "select");
-	assert.notEqual(lineageEntry!.submission, undefined);
 });
 
 test("untrackedScope is accepted only by the inspect operation", async (t) => {
@@ -2270,13 +2382,6 @@ test("inspect with a committed-range selector retains baseRef/committedOnly, and
 	assert.equal(starts[0]!.committedOnly, true);
 	assert.equal(starts[0]!.untrackedScope, "select");
 	assert.equal(retained.has(`${cwd}\u0000`), false);
-	const lineageEntry = retained.get(`${cwd}\u0000review-started`) as { untrackedScope: string; baseRef?: string } | undefined;
-	assert.notEqual(lineageEntry, undefined);
-	assert.equal(lineageEntry!.untrackedScope, "select");
-	// The lineage-scoped entry must stay a plain untracked selection: a
-	// leftover baseRef field would make readRetainedNativeUntrackedSelection
-	// mistake it for a RetainedNativeCaptureRoute.
-	assert.equal("baseRef" in lineageEntry!, false);
 });
 
 // gentle-pi#review-ready-inspect-selector: a plain inspect that resolves ready
