@@ -4,7 +4,7 @@ description: "Trigger: sync upstream, update fork, actualizar fork, traer cambio
 license: Apache-2.0
 metadata:
   author: Yoryoboy
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Activation Contract
@@ -43,6 +43,8 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
 | `origin/main` moved during the sync (push rejected, or `main..origin/main` non-empty after the fetch) | Another session may have pushed the same merge: compare with `git diff --stat <local-merge> origin/main`. Identical tree and parents: `git rebase --onto origin/main <local-merge> main` to keep only the local commits on top, then push. Otherwise stop and report; never force push |
 | RDD stop hook flags the merge | Run `gentle_review` assess with `baseRef` = pre-merge `HEAD` and `committedOnly: true`; inspect only if `reviewDue` is true |
 | `gsm update --models` fails with an OAuth `invalid_grant` | Report the provider; the user must log in again (`/login` inside `gsm`). It never blocks the sync |
+| `~/apps/gentle-shell-gpui/target/release/gentle-shell-server` is missing (after `cargo clean`) | yoryo-linux's remote-access service runs that exact path: rebuild it (`cargo build --release --locked -p gentle-shell-server` in `~/apps/gentle-shell-gpui`), then `systemctl --user restart gentle-shell-server`. Never `cargo clean` there without rebuilding |
+| Step 13 shows the two servers on different versions | Update the older one as step 13 says; never leave the host (yoryo-server) older than yoryo-linux |
 
 ## Execution Steps
 
@@ -72,10 +74,15 @@ Never call bare `pnpm` here: a machine whose global pnpm wrapper lost its `@pnpm
     - `fish -c 'gsm update --models' </dev/null` refreshes the model catalogs;
     - `fish -c 'gsm --version' </dev/null` reports the final Shell, Pi and home versions.
     Do not use `gsm update --all` or plain `gsm update`: on this checkout they refuse to change Pi (step 9 covers it).
+13. Remote-access servers (Gentle Shell GPUI). Two `gentle-shell-server` systemd user units serve remote and phone access:
+    - **yoryo-linux** (this PC, not the host): the unit runs `~/apps/gentle-shell-gpui/target/release/gentle-shell-server run --tailnet=47471 --web=47472`. A rebuild of that checkout replaces the binary in place; it only takes effect after `systemctl --user restart gentle-shell-server`. The restart stops this machine's agents, this session included, and they come back restored, so run it last, detached (`setsid nohup sh -c 'sleep 3; systemctl --user restart gentle-shell-server' >/tmp/gss-restart.log 2>&1 </dev/null &`), and say so in the report.
+    - **yoryo-server** (Debian 13, terminal only, always on, the **host**: it serves the phone PWA at `https://yoryo-server.tail44c758.ts.net/`): update with `ssh yoryo-server 'curl -fsSL https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell-gpui/main/packaging/server/install.sh | sh && ~/.local/bin/gentle-shell-server install --tailnet --web'`. Never copy this PC's build there: it links glibc 2.44 and Debian has 2.41. `install` restarts the server; its sessions come back restored, and the phone access path, the machine list and `tailscale serve` stay as they were.
+    - Check both: `gentle-shell-server version` and `status` here (from `target/release`) and over `ssh yoryo-server '~/.local/bin/gentle-shell-server status'`. The last line must say `phone access: serving` on yoryo-server and `not serving (this machine isn't the host…)` here.
+    - Never put a bare hostname for yoryo-server in the host's machine list: Debian maps its own hostname to `127.0.1.1` in `/etc/hosts`, so the host can't recognize its own entry and the phone shows a duplicate "Not reachable" yoryo-server. The entry's `host` is `yoryo-server.tail44c758.ts.net` (fingerprint `tailscale://yoryo-server:47471`).
 
 ## Output Contract
 
-Return in this order: what is new upstream (by theme), the conflicts and how each was resolved, whether fork-only commits are intact, dependency changes and the Pi version (old → new, or held back by `minimumReleaseAge`), typecheck and test results (pass/fail counts), the push result (`old..new`), the backup branch status, and the extension and model-catalog refresh results.
+Return in this order: what is new upstream (by theme), the conflicts and how each was resolved, whether fork-only commits are intact, dependency changes and the Pi version (old → new, or held back by `minimumReleaseAge`), typecheck and test results (pass/fail counts), the push result (`old..new`), the backup branch status, the extension and model-catalog refresh results, and both remote-access servers' versions and phone-access status (step 13).
 
 ## References
 
