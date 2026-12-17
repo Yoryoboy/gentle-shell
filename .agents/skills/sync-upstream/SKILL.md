@@ -4,7 +4,7 @@ description: "Trigger: sync upstream, update fork, actualizar fork, traer cambio
 license: Apache-2.0
 metadata:
   author: Yoryoboy
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Activation Contract
@@ -39,6 +39,8 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
 | Conflict whose intent on either side is unclear | Ask one focused question naming the file and both intents |
 | `pnpm-lock.yaml` conflicts | Take upstream's lockfile, then let steps 8–9 regenerate it; the fork's lockfile only carries the Pi bump |
 | `gentle-shell update --all` refuses Pi with "ownership could not be verified" | Expected for this source checkout: Pi comes from its `node_modules`, so step 9 updates it with pnpm |
+| Step 9 lands a Pi newer than the last entry of `AUDITED_PI_EDITOR_VERSIONS` (`lib/vim-editor-adapter.ts`) | Do not keep it: the vim editor adapter rejects it (`Unsupported Pi editor layout/version`, ~120 failing tests, broken `gsm` editor). Undo the bump (`git reset --soft HEAD~1`, `git restore --staged --worktree pnpm-lock.yaml`), move `node_modules/.pnpm-workspace-state-v1.json` aside and rerun `install --frozen-lockfile` so pnpm actually downgrades; report Pi as held back until upstream audits it |
+| Only `tests/built-web-guard.test.ts` fails, with `ERR_INTERNAL_ASSERTION: Unreachable code` | Environmental: its `cpSync` of the checkout hits the live CodeGraph socket `.codegraph/daemon.sock`. Not a merge regression; report it and proceed |
 | A test fails after the merge | Fix it when the fork/upstream interaction causes it; otherwise stop and report it with its output |
 | `origin/main` moved during the sync (push rejected, or `main..origin/main` non-empty after the fetch) | Another session may have pushed the same merge: compare with `git diff --stat <local-merge> origin/main`. Identical tree and parents: `git rebase --onto origin/main <local-merge> main` to keep only the local commits on top, then push. Otherwise stop and report; never force push |
 | RDD stop hook flags the merge | Run `gentle_review` assess with `baseRef` = pre-merge `HEAD` and `committedOnly: true`; inspect only if `reviewDue` is true |
@@ -62,7 +64,7 @@ The fork carries fork-only commits (`git log upstream/main..main`) that upstream
    - Deletion guard: `git diff --diff-filter=D --name-only ORIG_HEAD HEAD -- .agents/` must print nothing. Then list every other deletion with `git diff --diff-filter=D --name-only ORIG_HEAD HEAD` and name, for each one, the upstream commit that deleted it (`git log --oneline -1 --diff-filter=D upstream/main -- <file>`); report them in the output.
    - Content check: for every file in the fork-only commits, `git diff <fork-commit> HEAD -- <file>` must still show the fork's added lines.
 8. Dependencies: always run `npx -y pnpm@11.1.1 install`.
-9. Pi runtime: `npx -y pnpm@11.1.1 update --no-save '@earendil-works/*'`, then read the version back with `node -p "require('./node_modules/@earendil-works/pi-coding-agent/package.json').version"`. `--no-save` is mandatory: without it pnpm rewrites the `package.json` ranges, a permanent fork drift. pnpm's `minimumReleaseAge` (72 h) may hold back a fresh Pi release; that is policy, not a failure. If `pnpm-lock.yaml` changed, commit it alone: `chore(deps): update Pi runtime to <version>`. The running session loads Pi from this `node_modules`, so after a Pi bump its lazy-loaded tools (codemode) can break: prefer plain tools for the rest of the run and tell the user to restart `gsm`.
+9. Pi runtime: `npx -y pnpm@11.1.1 update --no-save '@earendil-works/*'`, then read the version back with `node -p "require('./node_modules/@earendil-works/pi-coding-agent/package.json').version"`. `--no-save` is mandatory: without it pnpm rewrites the `package.json` ranges, a permanent fork drift. Only keep the bump when the new pi-tui version appears in `AUDITED_PI_EDITOR_VERSIONS` in `lib/vim-editor-adapter.ts` (see Decision Gates). pnpm's `minimumReleaseAge` (72 h) may hold back a fresh Pi release; that is policy, not a failure. If `pnpm-lock.yaml` changed, commit it alone: `chore(deps): update Pi runtime to <version>`. The running session loads Pi from this `node_modules`, so after a Pi bump its lazy-loaded tools (codemode) can break: prefer plain tools for the rest of the run and tell the user to restart `gsm`.
 10. Verify: `npx -y pnpm@11.1.1 run typecheck` then `npx -y pnpm@11.1.1 test`. Use background execution; the suite takes about three minutes.
 
 Run each of these commands as its own step, with `timeout` and `< /dev/null` (for example `timeout 300 npx -y pnpm@11.1.1 install < /dev/null`): `install` can print `Done` and then never exit, which stalls any chained command behind it. A timeout exit after `Done` is not an install failure; check `git status` for lockfile drift and continue.
