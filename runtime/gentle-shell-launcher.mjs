@@ -166,6 +166,14 @@ export function parseLauncherArgs(argv          )                     {
 			commandArgs = argv.slice(i + 1);
 			break;
 		}
+		// `tower` takes the home selectors ahead of it too (the desktop app passes
+		// GENTLE_SHELL_ARGS there), but only with an option of its own next: Pi
+		// rejects those, while a bare `tower` after a selector stays a Pi message.
+		if (arg === "tower" && /^--(no-open|json|port(=.*)?)$/.test(argv[i + 1] ?? "") && command === undefined && !separated && passthrough.length === 0) {
+			command = "tower";
+			commandArgs = argv.slice(i + 1);
+			break;
+		}
 		if (passthrough.length === 0 && isPiSubcommand(arg)) {
 			piSubcommand = arg;
 		}

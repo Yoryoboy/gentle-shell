@@ -70,6 +70,21 @@ test("existing subcommands still parse as before", () => {
 	assert.deepEqual(parseLauncherArgs(["--link", "tower"]).passthrough, ["tower"]);
 });
 
+test("tower with its own options is recognised after the home selectors", () => {
+	// The desktop app puts GENTLE_SHELL_ARGS (such as --home <dir>) ahead of the subcommand.
+	for (const options of [["--no-open", "--json"], ["--json"], ["--port", "4242"], ["--port=4242"]]) {
+		const parsed = parseLauncherArgs(["--home", "/custom", "tower", ...options]);
+		assert.equal(parsed.command, "tower");
+		assert.equal(parsed.home, "/custom");
+		assert.deepEqual(parsed.commandArgs, options);
+		assert.deepEqual(parsed.passthrough, []);
+	}
+	// Anything else after a selector is still Pi's.
+	assert.deepEqual(parseLauncherArgs(["--home", "/custom", "tower"]).passthrough, ["tower"]);
+	assert.deepEqual(parseLauncherArgs(["--link", "tower", "--model", "x"]).passthrough, ["tower", "--model", "x"]);
+	assert.deepEqual(parseLauncherArgs(["-p", "tower", "--no-open"]).passthrough, ["-p", "tower", "--no-open"]);
+});
+
 function isolatedEnv(root: string): NodeJS.ProcessEnv {
 	return { HOME: root, USERPROFILE: root, PATH: process.env.PATH, GENTLE_TOWER_HOME: join(root, "hub"), GENTLE_SHELL_NO_AUTO_SETUP: "1" };
 }
